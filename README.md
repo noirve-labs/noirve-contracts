@@ -5,7 +5,7 @@ Liquidity, bin by bin. NOIRVE is a DLMM (bin-based liquidity) for stock tokens o
 > **Status: BETA on testnet. Not audited.** NOIRVE's own changes have only had an internal self-review ([INTERNAL-REVIEW.md](INTERNAL-REVIEW.md)). Do not use real funds.
 
 - Site: https://noirve.xyz · App (testnet): https://noirve.xyz/app.html?chain=testnet
-- X: https://x.com/noirvexyz · Telegram: https://t.me/noirvexyz
+- X: https://x.com/noirvexyz · Telegram: [group](https://t.me/noirvechat), [news](https://t.me/noirvexyz)
 
 ## What this is
 
