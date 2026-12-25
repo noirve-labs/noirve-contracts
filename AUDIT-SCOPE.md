@@ -1,6 +1,6 @@
 # NOIRVE: audit scope
 
-NOIRVE is a bin-based DLMM for Robinhood Chain (chain id 4663). It is a fork of **Liquidity Book v2.2 by LFJ** ([lfj-gg/joe-v2](https://github.com/lfj-gg/joe-v2), MIT) that adds fee presets, a read-only lens, a token and deploy scripts. Nothing is deployed yet. This document is for the auditor.
+NOIRVE is a bin-based DLMM for Robinhood Chain (chain id 4663). It is a fork of **Liquidity Book v2.2 by LFJ** ([lfj-gg/joe-v2](https://github.com/lfj-gg/joe-v2), MIT) that adds fee presets, a read-only lens, a fee vault, a token and deploy scripts. It is deployed on testnet only. This document is for the auditor.
 
 ## 1. What changed from upstream
 
@@ -12,9 +12,11 @@ Upstream base: `lfj-gg/joe-v2` at commit **`24efde2`** ("Add liquidity overflow 
 | --- | --- | --- | --- |
 | `src/noirve/NoirvePresets.sol` | new | 86 | Library: 12 bin-step presets, all open, 5% protocol share; adds steps 80 and 125 |
 | `src/noirve/LBLens.sol` | new | 167 | Read-only lens: pools, bins and positions in one call. No state, no owner, holds no funds |
+| `src/noirve/NoirveVault.sol` | new | 245 | Fee recipient. Puts the 5% protocol share back into the same pools as liquidity. **Holds funds**; never swaps, no shares, 7-day public wait on any exit |
 | `src/noirve/NoirToken.sol` | new | 21 | `$NOIR`: fixed-supply OpenZeppelin ERC20 + Permit + Burnable. No owner, no mint after deploy |
 | `script/deploy-noirve.s.sol` | new | 143 | Deploys Factory, Pair implementation, Router, Quoter and Lens, sets quote assets and presets, and offers ownership to `NOIRVE_OWNER` |
 | `script/deploy-noir-token.s.sol` | new | – | Deploys `NoirToken` |
+| `script/deploy-vault.s.sol` | new | – | Deploys `NoirveVault` and makes it the fee recipient; refuses to run on mainnet |
 | `script/dev/*` | new | – | Local seeding for anvil only (out of scope) |
 | `test/noirve/Noirve.t.sol` | new | – | NOIRVE tests (see section 5) |
 | `foundry.toml` | changed | – | `optimizer_runs` 800 → 200 (LBPair exceeded EIP-170 24 KB at 800); adds `allow_internal_expect_revert`, Robinhood RPC endpoints and a `deployments/` write permission |
@@ -27,7 +29,7 @@ Upstream was built and audited at `optimizer_runs = 800`. NOIRVE builds at **200
 
 **In scope**
 
-1. `src/noirve/NoirvePresets.sol`, `src/noirve/LBLens.sol`, `src/noirve/NoirToken.sol`
+1. `src/noirve/NoirveVault.sol` (please spend the most time here), `src/noirve/NoirvePresets.sol`, `src/noirve/LBLens.sol`, `src/noirve/NoirToken.sol`
 2. `script/deploy-noirve.s.sol` and `script/deploy-noir-token.s.sol`: the deployed configuration (constructor arguments, presets, ownership handover)
 3. The upstream contracts **as configured by NOIRVE**: `LBFactory`, `LBPair`, `LBRouter`, `LBQuoter` and their libraries. We are asking for a review of the configuration and of the changes, not a full re-audit of Liquidity Book.
 
@@ -41,7 +43,7 @@ Upstream was built and audited at `optimizer_runs = 800`. NOIRVE builds at **200
 | Protocol share | 500 bps (5% of each swap fee) on every preset; LB maximum is 2,500 |
 | Quote assets | USDG and WETH (addresses supplied at deploy) |
 | Legacy factories and routers (Joe V1, LB V2.0, V2.1) | `address(0)`: a new chain has none |
-| Fee recipient | `NOIRVE_FEE_RECIPIENT` |
+| Fee recipient | `NoirveVault` once `deploy-vault.s.sol` has run; before that `NOIRVE_FEE_RECIPIENT` |
 | Owner | `NOIRVE_OWNER`, offered with `Ownable2Step`; must call `acceptOwnership()` |
 | `LB_HOOKS_MANAGER_ROLE` | granted to nobody |
 
@@ -94,15 +96,18 @@ forge test --match-path "test/noirve/*"   # NOIRVE only
 | Suite | Result |
 | --- | --- |
 | `test/noirve/Noirve.t.sol` | 7/7 pass: presets open with 5% share, base fees match the schedule, maximum fee under 10%, fee recipient and quote assets, anyone can create pools on steps 80/125, a full flow (create, add, swap, protocol fees, lens), and an ownership handover that leaves no hooks manager |
+| `test/noirve/NoirveVault.t.sol` | 14/14 pass (2 fuzzed): collect, compound, pull, the 10-minute average check, a pushed price, bad inputs, the 7-day exit, two-step ownership, token conservation |
 | `test/noirve/NoirToken.t.sol` | 6/6 pass: metadata, no mint function, no transfer tax (fuzzed), burn, permit, zero-recipient revert |
 | Full suite | 329/331 pass on Foundry 1.10.1. The 2 failures (`test_MaxLengthOracle`, `testFuzz_revert_IncreaseOracleLength`) run out of gas: growing the oracle to ~65k samples in one call needs over 2^30 gas, which is Foundry 1.x's default per-test limit. With the limit lifted, `test_MaxLengthOracle` passes (9.92 billion gas). See `SLITHER-TRIAGE.md`. |
 
 ## 6. Static analysis
 
-Slither 0.11.6 (`--exclude-informational`, filtering `lib/`, `test/` and `script/`) reports 215 results. Every High and Medium is triaged in [`SLITHER-TRIAGE.md`](SLITHER-TRIAGE.md). None points to a defect in NOIRVE's code.
+Slither 0.11.6 (`--exclude-informational`, filtering `lib/`, `test/` and `script/`) reported 215 results before the Vault was added; every High and Medium of that run is triaged in [`SLITHER-TRIAGE.md`](SLITHER-TRIAGE.md). The later run that includes the Vault is in [`TEST-REPORT.md`](TEST-REPORT.md), section 5. None points to a defect in NOIRVE's code.
 
 ## 7. Known points to look at
 
+- **Vault keeper trust.** `compound` only runs while the active bin is within 5 bins of its own 10-minute average, taken from the pair's oracle. Can a keeper, or someone trading against the Vault, still profit from a thin pool? Is the per-pair start time (`startHistory`) enough against a freshly switched-on oracle? See V-01 to V-07 in [`INTERNAL-REVIEW.md`](INTERNAL-REVIEW.md).
+- **Vault and the factory owner.** `setFeeRecipient` can point future fees elsewhere at once. The 7-day wait covers only what the Vault already holds.
 - **Permissionless pools with look-alike tokens.** Every preset is open, so anyone can create `FAKE-NVDA/USDG`. The contracts cannot prevent this. The app should show a verified token list and mark unknown tokens.
 - **Stock tokens.** Their markets close and gap. Prices can jump across many bins when trading reopens, and the variable fee caps at the preset maximum.
 - **Lens gas.** `findPosition` and `getBinsAround` loop over `2 × radius + 1` bins. They are view functions, so a large radius only costs the caller's RPC gas.

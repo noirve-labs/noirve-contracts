@@ -93,3 +93,28 @@ If $NOIR launches on a launchpad (e.g. Pons), the launchpad deploys its own toke
 ## 6. Disclaimer
 
 This document is a self-review by the developers and is provided for transparency only. It is not a security guarantee and is not an audit. Smart contracts can have bugs that tests and reviews do not find. Testnet only; do not use real funds.
+
+## NoirveVault (added 25 Dec 2026, self-review, NOT an audit)
+
+`src/noirve/NoirveVault.sol` receives the 5% protocol share as the factory's fee recipient and mints it
+back into the same pair. 14 tests in `test/noirve/NoirveVault.t.sol`, two of them fuzzed. Deployed on testnet only.
+
+Known limits, for the auditor:
+
+- V-01 (trust, narrowed): the keeper chooses when and where to place liquidity. A stolen keeper key could
+  move the price of a thin pool, compound at that price and trade against it. `compound` now refuses unless
+  the active bin is within 5 bins of its own 10-minute average from the pair's oracle. What is left: someone
+  who holds a thin pool's price away from the market for about 10 minutes, or who works inside the 5 bins.
+  The key cannot send tokens out directly.
+- V-07 (found while testing V-01, fixed): a freshly switched-on oracle fills the time before its first
+  sample with the bin it saw first, so pushing the price first and switching the oracle on after would have
+  passed the check. The vault now keeps its own start time per pair (`startHistory`, anyone, once) and only
+  uses time after it. `compound` therefore works 10 minutes after `startHistory`.
+- V-02 (trust): the owner can take everything out after a 7-day public wait. Use a multisig.
+- V-03: `EXIT_DELAY` covers what the vault holds. It does not stop the factory owner from pointing future
+  fees somewhere else with `setFeeRecipient`, which takes effect at once.
+- V-04: the balance is shared. USDG collected from one pool can be placed in another; the keeper limits
+  this with `maxX` and `maxY`. Rounding dust stays in the vault.
+- V-05: stock tokens can be paused or restricted by their issuer. `collect`, `compound` and `pull` then
+  revert for that pair until it is lifted.
+- V-06: positions lose value when prices move. Nothing in the contract protects the vault from that.

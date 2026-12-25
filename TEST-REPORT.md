@@ -58,3 +58,27 @@ The original LFJ test suite passes. The only failure seen earlier, an oracle tes
 - Aderyn: it has no Windows build (latest release v0.6.8 ships macOS and Linux only), so it was not run.
 - No independent human audit.
 - No formal verification of NOIRVE's own files.
+
+## 5. NoirveVault (added 25 December 2026, UTC)
+
+`forge test --match-path "test/noirve/NoirveVault.t.sol"`: **14 Vault tests passed, 0 failed.** The file also re-runs the 7 tests of `Noirve.t.sol` it inherits, so Foundry prints 21.
+
+- **Compounding conserves tokens** (fuzzed, 1,024 runs, any trade size and width): nothing is lost, the price does not move, nobody else is paid.
+- **The 10-minute average matches a hand count** (fuzzed, 1,024 runs of 60 random trades each).
+- **A pushed price is refused, even from the keeper**, in the same block and one minute later.
+- **Price history from before the Vault's own start time is never used.** This gap was found while writing the tests and fixed before the testnet deployment (V-07 in `INTERNAL-REVIEW.md`).
+- Tokens can leave only after a public 7-day wait; only the keeper or owner can place or move liquidity; pairs not made by the factory are rejected.
+
+Slither 0.11.6, same command as section 3, on the whole project with the Vault: 6 High (the same upstream ones), 54 Medium, 166 Low. In `NoirveVault.sol`: 0 High, 10 Medium, 6 Low, all read by us:
+
+| Finding | Count | Our reading |
+| --- | --- | --- |
+| `incorrect-equality` (Medium) | 2 | Checks for "nothing to add" and "history not started". Not a balance an attacker gains from matching. |
+| `reentrancy-no-eth` (Medium) | 1 | `startHistory` writes after a call to the pair. The pair is checked against the factory first and the function is `nonReentrant`. |
+| `uninitialized-local` (Medium) | 1 | A counter that starts at 0. Intended. |
+| `unused-return` (Medium) | 6 | Values the Vault does not need. |
+| `missing-zero-check` (Low) | 2 | A zero keeper is allowed: it means only the owner can act. |
+| `calls-loop` (Low) | 1 | `pull` reads one balance per bin the keeper lists. |
+| `timestamp` (Low) | 3 | The 7-day wait and the 10-minute window. A few seconds of drift does not matter to either. |
+
+This is a self-review, not an audit.

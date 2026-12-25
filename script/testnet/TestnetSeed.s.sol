@@ -52,7 +52,11 @@ contract TestnetSeed is NoirveDeployer {
     address sender;
     uint256 seedEth;
 
-    function run() external override returns (Deployed memory) {
+    function run() external virtual override returns (Deployed memory) {
+        return _run();
+    }
+
+    function _run() internal returns (Deployed memory) {
         require(block.chainid == 46630, "TestnetSeed: Robinhood Chain testnet (46630) only");
         sender = msg.sender;
         seedEth = vm.envOr("NOIRVE_SEED_ETH", uint256(0));
