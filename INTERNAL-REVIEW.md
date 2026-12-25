@@ -97,7 +97,8 @@ This document is a self-review by the developers and is provided for transparenc
 ## NoirveVault (added 25 Dec 2026, self-review, NOT an audit)
 
 `src/noirve/NoirveVault.sol` receives the 5% protocol share as the factory's fee recipient and mints it
-back into the same pair. 14 tests in `test/noirve/NoirveVault.t.sol`, two of them fuzzed. Deployed on testnet only.
+back into the same pair. `$NOIR` / stock pairs are the exception: their `$NOIR` fees go to `0x…dEaD` and their
+stock fees to `src/noirve/NoirStockVault.sol`. 21 tests in `test/noirve/NoirveVault.t.sol`, three of them fuzzed. Deployed on testnet only.
 
 Known limits, for the auditor:
 
@@ -118,3 +119,9 @@ Known limits, for the auditor:
 - V-05: stock tokens can be paused or restricted by their issuer. `collect`, `compound` and `pull` then
   revert for that pair until it is lifted.
 - V-06: positions lose value when prices move. Nothing in the contract protects the vault from that.
+- V-08 (trust): the owner can take stock tokens out of the Stock Vault after a 30-day public wait. That door
+  exists because an issuer can migrate or restrict a stock token. Use a multisig.
+- V-09: `setNoir` works once and `addNoirPair` cannot be undone. A wrong address there needs a new vault.
+- V-10: burning means sending to `0x…dEaD`. `totalSupply()` does not go down; subtract that balance.
+- V-11: liquidity placed before a pair was marked with `addNoirPair` stays placed. After `pull` its tokens go
+  back to the shared balance, not through the burn.

@@ -4,6 +4,9 @@ pragma solidity ^0.8.20;
 
 import {NoirveTest, ERC20Mock, ILBPair, ILBRouter, IERC20} from "./Noirve.t.sol";
 import {NoirveVault} from "src/noirve/NoirveVault.sol";
+import {NoirStockVault} from "src/noirve/NoirStockVault.sol";
+import {TimelockedExit} from "src/noirve/TimelockedExit.sol";
+import {NoirvePresets} from "src/noirve/NoirvePresets.sol";
 import {ILBFactory} from "src/interfaces/ILBFactory.sol";
 
 contract FakePair {
@@ -270,17 +273,17 @@ contract NoirveVaultTest is NoirveTest {
         uint256 id = vault.announceExit(IERC20(address(usdg)), treasury, 60e18);
         uint256 ready = block.timestamp + 7 days;
         vm.warp(ready - 1);
-        vm.expectRevert(abi.encodeWithSelector(NoirveVault.NoirveVault__TooEarly.selector, ready));
+        vm.expectRevert(abi.encodeWithSelector(TimelockedExit.Exit__TooEarly.selector, ready));
         vault.executeExit(id);
         vm.warp(ready);
         vault.executeExit(id);
         assertEq(usdg.balanceOf(treasury), 60e18);
-        vm.expectRevert(NoirveVault.NoirveVault__NoSuchExit.selector);
+        vm.expectRevert(TimelockedExit.Exit__NoSuchExit.selector);
         vault.executeExit(id);
         uint256 id2 = vault.announceExit(IERC20(address(usdg)), treasury, 40e18);
         vault.cancelExit(id2);
         vm.warp(ready + 30 days);
-        vm.expectRevert(NoirveVault.NoirveVault__NoSuchExit.selector);
+        vm.expectRevert(TimelockedExit.Exit__NoSuchExit.selector);
         vault.executeExit(id2);
         vm.stopPrank();
     }
@@ -314,5 +317,130 @@ contract NoirveVaultTest is NoirveTest {
         // dust: 1e18 / width rounds down (at most width parts in 1e18), plus rounding in each bin
         assertLe(noir.balanceOf(address(vault)), uint256(fx) * width / 1e18 + 2 * uint256(width) + 1);
         assertLe(usdg.balanceOf(address(vault)), uint256(fy) * width / 1e18 + 2 * uint256(width) + 1);
+    }
+
+    // ---------------------------------------------------------------- $NOIR / stock pairs
+    // Here `usdg` plays the stock token.
+
+    NoirStockVault stocks;
+
+    function _startNoir() internal {
+        _start();
+        stocks = new NoirStockVault(owner_);
+        vm.startPrank(owner_);
+        vault.setNoir(IERC20(address(noir)), address(stocks));
+        vault.addNoirPair(pair);
+        vm.stopPrank();
+    }
+
+    /// For any trades: all $NOIR fees burned, all stock fees in the stock vault, not one unit elsewhere,
+    /// and what the vault holds for other pools is not touched.
+    function testFuzz_Noir_BurnsNoirKeepsStock(uint256 inY, uint256 inX, uint256 oldX, uint256 oldY) public {
+        _startNoir();
+        _swap(usdg, noir, bound(inY, 1e15, 4_000e18));
+        _swap(noir, usdg, bound(inX, 1e15, 4_000e18));
+        oldX = bound(oldX, 0, 1e24);
+        oldY = bound(oldY, 0, 1e24);
+        noir.mint(address(vault), oldX);
+        usdg.mint(address(vault), oldY);
+        (uint128 fx, uint128 fy) = pair.getProtocolFees();
+        assertGt(fx, 1);
+        assertGt(fy, 1);
+        vm.prank(bob); // anyone
+        vault.collect(pair);
+        assertEq(noir.balanceOf(vault.BURN()), fx - 1, "burned");
+        assertEq(usdg.balanceOf(address(stocks)), fy - 1, "kept");
+        assertEq(noir.balanceOf(address(vault)), oldX, "other pools' tokens untouched");
+        assertEq(usdg.balanceOf(address(vault)), oldY, "other pools' tokens untouched");
+    }
+
+    function test_Noir_CollectWithNothingWaiting() public {
+        _startNoir();
+        vault.collect(pair);
+        assertEq(noir.balanceOf(vault.BURN()), 0);
+    }
+
+    function test_Noir_WorksWithNoirAsTokenY() public {
+        _start();
+        stocks = new NoirStockVault(owner_);
+        vm.startPrank(owner_);
+        vault.setNoir(IERC20(address(usdg)), address(stocks)); // now token Y is $NOIR
+        vault.addNoirPair(pair);
+        vm.stopPrank();
+        _trade();
+        (uint128 fx, uint128 fy) = pair.getProtocolFees();
+        vault.collect(pair);
+        assertEq(usdg.balanceOf(vault.BURN()), fy - 1);
+        assertEq(noir.balanceOf(address(stocks)), fx - 1);
+    }
+
+    function test_Noir_SetOnceOwnerOnlyAndChecked() public {
+        _start();
+        stocks = new NoirStockVault(owner_);
+        vm.prank(keeper);
+        vm.expectRevert();
+        vault.setNoir(IERC20(address(noir)), address(stocks));
+        vm.prank(keeper);
+        vm.expectRevert();
+        vault.addNoirPair(pair);
+        ILBPair other = d.factory.createLBPair(IERC20(address(weth)), IERC20(address(usdg)), ID_ONE, 80);
+        vm.startPrank(owner_);
+        vm.expectRevert(NoirveVault.NoirveVault__NotANoirPair.selector);
+        vault.addNoirPair(pair); // $NOIR not named yet
+        vm.expectRevert(NoirveVault.NoirveVault__ZeroAddress.selector);
+        vault.setNoir(IERC20(address(noir)), address(0));
+        vault.setNoir(IERC20(address(noir)), address(stocks));
+        vm.expectRevert(NoirveVault.NoirveVault__NoirAlreadySet.selector);
+        vault.setNoir(IERC20(address(noir)), owner_);
+        vm.expectRevert(NoirveVault.NoirveVault__NotANoirPair.selector);
+        vault.addNoirPair(other);
+        vm.stopPrank();
+        ILBPair fake = ILBPair(address(new FakePair(IERC20(address(noir)), IERC20(address(usdg)))));
+        vm.prank(owner_);
+        vm.expectRevert(NoirveVault.NoirveVault__UnknownPair.selector);
+        vault.addNoirPair(fake);
+    }
+
+    function test_Noir_CannotBeCompounded() public {
+        _startNoir();
+        _trade();
+        _settle();
+        uint24 id = pair.getActiveId();
+        vm.prank(keeper);
+        vm.expectRevert(NoirveVault.NoirveVault__NoirPair.selector);
+        vault.compound(pair, 5, id, 0, type(uint256).max, type(uint256).max);
+    }
+
+    /// The highest share Liquidity Book allows, 25%, set on this one pair as on testnet.
+    function test_Noir_QuarterOfTheFeeIsRouted() public {
+        _startNoir();
+        NoirvePresets.Preset memory p = NoirvePresets.get(125);
+        d.factory.setFeesParametersOnPair(
+            IERC20(address(noir)), IERC20(address(usdg)), 125, p.baseFactor, p.filterPeriod, p.decayPeriod,
+            p.reductionFactor, p.variableFeeControl, 2_500, p.maxVolatilityAccumulator
+        );
+        _swap(usdg, noir, 100e18); // stays inside the active bin: base fee only, 1.14%
+        vault.collect(pair);
+        assertApproxEqRel(usdg.balanceOf(address(stocks)), 100e18 * 114 / 10_000 / 4, 1e14);
+    }
+
+    function test_StockVault_ThirtyDayExitOwnerOnly() public {
+        _startNoir();
+        _trade();
+        vault.collect(pair);
+        uint256 held = usdg.balanceOf(address(stocks));
+        vm.prank(keeper);
+        vm.expectRevert();
+        stocks.announceExit(IERC20(address(usdg)), keeper, held);
+        vm.startPrank(owner_);
+        uint256 id = stocks.announceExit(IERC20(address(usdg)), treasury, held);
+        uint256 ready = vm.getBlockTimestamp() + 30 days;
+        vm.warp(ready - 1);
+        vm.expectRevert(abi.encodeWithSelector(TimelockedExit.Exit__TooEarly.selector, ready));
+        stocks.executeExit(id);
+        vm.warp(ready);
+        stocks.executeExit(id);
+        vm.stopPrank();
+        assertEq(usdg.balanceOf(treasury), held);
     }
 }

@@ -2,14 +2,14 @@
 
 pragma solidity ^0.8.20;
 
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 import {ILBFactory} from "src/interfaces/ILBFactory.sol";
 import {ILBPair} from "src/interfaces/ILBPair.sol";
 import {LiquidityConfigurations} from "src/libraries/math/LiquidityConfigurations.sol";
+import {TimelockedExit} from "./TimelockedExit.sol";
 
 /**
  * @title NoirveVault
@@ -23,12 +23,14 @@ import {LiquidityConfigurations} from "src/libraries/math/LiquidityConfiguration
  *    active bin of a thin pool can be pushed around inside one block.
  *  - Even the keeper can only {compound} while the price is within MAX_DRIFT bins of its own average
  *    over the last TWAP_WINDOW, read from the pair's oracle. No history, no compounding.
- *  - Tokens can only leave through {announceExit} followed by {executeExit} at least EXIT_DELAY later,
- *    so an exit is always visible on chain before it happens.
+ *  - $NOIR / stock pairs are the exception to compounding: their $NOIR fees are burned and their stock
+ *    fees go to {NoirStockVault}. The fees already arrive as those two tokens, so nothing is bought.
+ *  - Otherwise tokens can only leave through {announceExit} followed by {executeExit} at least 7 days
+ *    later, so an exit is always visible on chain before it happens.
  *
  *  NOT AUDITED.
  */
-contract NoirveVault is Ownable2Step, ReentrancyGuard {
+contract NoirveVault is TimelockedExit {
     using SafeERC20 for IERC20;
 
     error NoirveVault__NotKeeper();
@@ -40,44 +42,44 @@ contract NoirveVault is Ownable2Step, ReentrancyGuard {
     error NoirveVault__AlreadyStarted();
     error NoirveVault__FarFromAverage(uint24 activeId, uint24 averageId);
     error NoirveVault__ZeroAddress();
-    error NoirveVault__NoSuchExit();
-    error NoirveVault__TooEarly(uint256 readyAt);
+    error NoirveVault__NoirAlreadySet();
+    error NoirveVault__NotANoirPair();
+    error NoirveVault__NoirPair();
 
     event KeeperSet(address indexed keeper);
     event Collected(ILBPair indexed pair, uint256 amountX, uint256 amountY);
     event Compounded(ILBPair indexed pair, uint24 activeId, uint24 width, uint256 amountX, uint256 amountY);
     event HistoryStarted(ILBPair indexed pair);
     event Pulled(ILBPair indexed pair, uint256 bins);
-    event ExitAnnounced(uint256 indexed id, IERC20 token, address to, uint256 amount, uint256 readyAt);
-    event ExitCancelled(uint256 indexed id);
-    event ExitExecuted(uint256 indexed id, IERC20 token, address to, uint256 amount);
+    event NoirSet(IERC20 indexed noir, address indexed stockVault);
+    event NoirPairAdded(ILBPair indexed pair);
+    event Routed(ILBPair indexed pair, uint256 noirBurned, IERC20 indexed stock, uint256 stockKept);
 
-    struct Exit {
-        IERC20 token;
-        address to;
-        uint256 amount;
-        uint256 readyAt;
-    }
-
-    uint256 public constant EXIT_DELAY = 7 days;
     uint24 public constant MAX_WIDTH = 25;
     uint40 public constant TWAP_WINDOW = 10 minutes;
     uint24 public constant MAX_DRIFT = 5;
     /// @dev A sample covers at least two minutes, so ten always reach back past the window.
     uint16 public constant MIN_ORACLE_SIZE = 10;
+    /// @dev Tokens sent here can never move again. Works for any ERC20, with or without a burn function.
+    address public constant BURN = 0x000000000000000000000000000000000000dEaD;
 
     ILBFactory public immutable factory;
     address public keeper;
-    uint256 public exitCount;
-    mapping(uint256 id => Exit) public exits;
     mapping(ILBPair pair => uint256 timestamp) public historySince;
+
+    IERC20 public noir;
+    address public stockVault;
+    mapping(ILBPair pair => bool) public isNoirPair;
 
     modifier onlyKeeper() {
         if (msg.sender != keeper && msg.sender != owner()) revert NoirveVault__NotKeeper();
         _;
     }
 
-    constructor(ILBFactory factory_, address owner_, address keeper_) Ownable(owner_) {
+    constructor(ILBFactory factory_, address owner_, address keeper_)
+        Ownable(owner_)
+        TimelockedExit(7 days)
+    {
         if (address(factory_) == address(0)) revert NoirveVault__ZeroAddress();
         factory = factory_;
         keeper = keeper_;
@@ -108,6 +110,7 @@ contract NoirveVault is Ownable2Step, ReentrancyGuard {
         uint256 maxY
     ) external onlyKeeper nonReentrant {
         if (width == 0 || width > MAX_WIDTH) revert NoirveVault__BadWidth();
+        if (isNoirPair[pair]) revert NoirveVault__NoirPair();
         _collect(pair);
 
         uint24 activeId = pair.getActiveId();
@@ -172,36 +175,33 @@ contract NoirveVault is Ownable2Step, ReentrancyGuard {
         return uint24((now_ - then_) / TWAP_WINDOW);
     }
 
-    // ---------------------------------------------------------------- the only way out
-
-    function announceExit(IERC20 token, address to, uint256 amount) external onlyOwner returns (uint256 id) {
-        if (to == address(0)) revert NoirveVault__ZeroAddress();
-        id = exitCount++;
-        uint256 readyAt = block.timestamp + EXIT_DELAY;
-        exits[id] = Exit(token, to, amount, readyAt);
-        emit ExitAnnounced(id, token, to, amount, readyAt);
-    }
-
-    function cancelExit(uint256 id) external onlyOwner {
-        if (exits[id].readyAt == 0) revert NoirveVault__NoSuchExit();
-        delete exits[id];
-        emit ExitCancelled(id);
-    }
-
-    function executeExit(uint256 id) external onlyOwner nonReentrant {
-        Exit memory e = exits[id];
-        if (e.readyAt == 0) revert NoirveVault__NoSuchExit();
-        if (block.timestamp < e.readyAt) revert NoirveVault__TooEarly(e.readyAt);
-        delete exits[id];
-        e.token.safeTransfer(e.to, e.amount);
-        emit ExitExecuted(id, e.token, e.to, e.amount);
-    }
-
     // ---------------------------------------------------------------- admin
 
     function setKeeper(address keeper_) external onlyOwner {
         keeper = keeper_;
         emit KeeperSet(keeper_);
+    }
+
+    /// @notice Name the $NOIR token and the vault its stock fees go to. Once only, so it cannot be redirected.
+    function setNoir(IERC20 noir_, address stockVault_) external onlyOwner {
+        if (address(noir) != address(0)) revert NoirveVault__NoirAlreadySet();
+        if (address(noir_) == address(0) || stockVault_ == address(0)) revert NoirveVault__ZeroAddress();
+        noir = noir_;
+        stockVault = stockVault_;
+        emit NoirSet(noir_, stockVault_);
+    }
+
+    /**
+     * @notice Mark a $NOIR / stock pair. From then on every {collect} burns its $NOIR fees and sends its
+     *         stock fees to the stock vault. There is no way to undo it.
+     */
+    function addNoirPair(ILBPair pair) external onlyOwner {
+        _check(pair);
+        if (address(noir) == address(0) || (pair.getTokenX() != noir && pair.getTokenY() != noir)) {
+            revert NoirveVault__NotANoirPair();
+        }
+        isNoirPair[pair] = true;
+        emit NoirPairAdded(pair);
     }
 
     // ---------------------------------------------------------------- internals
@@ -220,7 +220,17 @@ contract NoirveVault is Ownable2Step, ReentrancyGuard {
         uint256 x = tokenX.balanceOf(address(this));
         uint256 y = tokenY.balanceOf(address(this));
         pair.collectProtocolFees();
-        emit Collected(pair, tokenX.balanceOf(address(this)) - x, tokenY.balanceOf(address(this)) - y);
+        x = tokenX.balanceOf(address(this)) - x;
+        y = tokenY.balanceOf(address(this)) - y;
+        emit Collected(pair, x, y);
+
+        if (isNoirPair[pair]) {
+            // only what this collect brought in, never the balance kept for other pools
+            (uint256 burned, IERC20 stock, uint256 kept) = tokenX == noir ? (x, tokenY, y) : (y, tokenX, x);
+            if (burned > 0) noir.safeTransfer(BURN, burned);
+            if (kept > 0) stock.safeTransfer(stockVault, kept);
+            emit Routed(pair, burned, stock, kept);
+        }
     }
 
     /// @dev `width` bins above for X, `width` bins below for Y. The active bin is left alone: a deposit

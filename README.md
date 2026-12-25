@@ -17,11 +17,13 @@ NOIRVE adds:
 |---|---|
 | `src/noirve/NoirvePresets.sol` | 12 open bin-step presets, 5% protocol share, adds bin steps 80 and 125 |
 | `src/noirve/LBLens.sol` | Read-only lens so the app loads pools, bins and positions in one call |
-| `src/noirve/NoirveVault.sol` | Receives the 5% protocol fee share and puts it back into the same pools as liquidity. Testnet only, not audited |
+| `src/noirve/NoirveVault.sol` | Receives the 5% protocol fee share and puts it back into the same pools as liquidity. On `$NOIR` / stock pairs it burns the `$NOIR` side and keeps the stock side. Testnet only, not audited |
+| `src/noirve/NoirStockVault.sol`, `src/noirve/TimelockedExit.sol` | Holds those stock tokens; they can leave only after a public 30-day wait. Pays nobody. Testnet only, not audited |
 | `src/noirve/NoirToken.sol` | Plain fixed-supply ERC20 (not used if $NOIR launches on a launchpad) |
 | `script/deploy-noirve.s.sol` | Deploy script; never reads a private key, you sign with your own keystore |
 | `script/testnet/TestnetSeed.s.sol` | One-command testnet deploy with test tokens and 7 pools |
 | `script/deploy-vault.s.sol`, `script/testnet/TestnetAll.s.sol` | Vault deploy; full testnet deploy including the Vault |
+| `script/testnet/TestnetStockVault.s.sol` | Adds the `$NOIR` / stock loop to a testnet deployment |
 | `test/noirve/*` | Unit, fuzz and invariant tests |
 
 ## Testnet deployment (Robinhood Chain testnet, chain 46630)
@@ -32,7 +34,8 @@ NOIRVE adds:
 | LBRouter | `0x8409a1ccadE3B959B6287EAcB889c6C081B5cB02` |
 | LBQuoter | `0xe4215948750788b09bD1de38B83f2888aac64CB8` |
 | LBLens | `0x003DfECB55b360ad85e6fd85b078dB7A9C091f2E` |
-| NoirveVault | `0x4783a2737821c7EBe93D646d918c762B6B0C7035` |
+| NoirveVault | `0xEb41C074480FC11033Ffc7E23F80fAF3dcdC1397` |
+| NoirStockVault | `0x51823feD3026D805533D20AE1f36D7Fe9AD116be` |
 
 Full list, including test tokens: [deployments/testnet.json](deployments/testnet.json). There is no mainnet deployment.
 
@@ -42,7 +45,7 @@ Full list, including test tokens: [deployments/testnet.json](deployments/testnet
 git clone --recurse-submodules https://github.com/noirve-labs/noirve-contracts
 cd noirve-contracts
 forge build
-forge test --match-path "test/noirve/*"    # 35 tests: unit, fuzz, invariants
+forge test --match-path "test/noirve/*"    # 48 tests: unit, fuzz, invariants
 forge test                                  # full upstream suite
 ```
 
